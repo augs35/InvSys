@@ -1,0 +1,81 @@
+{% extends "base.html" %}
+{% block title %}History{% endblock %}
+{% block section_name %}History{% endblock %}
+{% block content %}
+<div class="page-heading">
+  <div>
+    <span class="eyebrow">Inventory activity</span>
+    <h1>Full history</h1>
+    <p>Every recorded borrow, return, addition, removal, and inventory update.</p>
+  </div>
+</div>
+
+<section class="card table-card history-card">
+  <div class="table-head">
+    <div>
+      <h2>All activity</h2>
+      <p>{{ entries|length }} records, newest first</p>
+    </div>
+  </div>
+  {% if entries %}
+    <div class="table-wrap">
+      <table class="history-table">
+        <thead>
+          <tr>
+            <th>Activity</th>
+            <th>Item / record</th>
+            <th>Person</th>
+            <th>Quantity</th>
+            <th>Date and time</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for entry in entries %}
+          <tr>
+            <td data-label="Activity">
+              <span class="history-action {{ entry.action }}">
+                {% if entry.action == 'borrow' %}Borrowed
+                {% elif entry.action == 'return' %}Returned
+                {% elif entry.action == 'added' %}Added
+                {% elif entry.action == 'removed' %}Removed
+                {% elif entry.action == 'updated' %}Updated
+                {% elif entry.action == 'moved' %}Moved
+                {% elif entry.action == 'folder_created' %}Folder created
+                {% elif entry.action == 'folder_renamed' %}Folder renamed
+                {% elif entry.action == 'folder_removed' %}Folder removed
+                {% elif entry.action == 'folder_moved' %}Folder moved
+                {% else %}{{ entry.action|replace('_', ' ')|title }}
+                {% endif %}
+              </span>
+            </td>
+            <td data-label="Item / record">
+              <span class="history-item">
+                {% if entry.item_exists %}
+                  <a href="{{ url_for('view_item', item_id=entry.item_id) }}">{{ entry.item_name }}</a>
+                {% else %}
+                  {{ entry.item_name }}
+                {% endif %}
+                {% if entry.details %}<small>{{ entry.details }}</small>{% endif %}
+              </span>
+            </td>
+            <td data-label="Person">{{ entry.person or '—' }}</td>
+            <td data-label="Quantity">
+              {% if entry.qty is not none %}
+                {% if entry.action == 'updated' and entry.qty > 0 %}+{% endif %}{{ entry.qty }}
+              {% else %}—{% endif %}
+            </td>
+            <td data-label="Date and time">{{ entry.timestamp|pretty_time }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  {% else %}
+    <div class="empty-state">
+      <div class="empty-illustration" aria-hidden="true">↻</div>
+      <h3>No history yet</h3>
+      <p>Inventory activity will appear here as items are used and updated.</p>
+    </div>
+  {% endif %}
+</section>
+{% endblock %}

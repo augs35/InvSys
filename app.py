@@ -128,6 +128,20 @@ def init_db():
     """)
 
     conn.execute("""
+        CREATE TABLE IF NOT EXISTS activity_history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            legacy_log_id INTEGER UNIQUE,
+            item_id INTEGER,
+            item_name TEXT NOT NULL,
+            action TEXT NOT NULL,
+            person TEXT,
+            qty INTEGER,
+            details TEXT,
+            timestamp TEXT NOT NULL
+        )
+    """)
+
+    conn.execute("""
         CREATE TABLE IF NOT EXISTS folders (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             name TEXT NOT NULL,
@@ -150,8 +164,35 @@ def init_db():
 
     conn.execute("CREATE INDEX IF NOT EXISTS idx_items_folder_id ON items(folder_id)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_folders_parent_id ON folders(parent_id)")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_activity_history_timestamp "
+        "ON activity_history(timestamp, id)"
+    )
+    conn.execute("""
+        INSERT OR IGNORE INTO activity_history
+            (legacy_log_id, item_id, item_name, action, person, qty, details, timestamp)
+        SELECT l.id, l.item_id,
+               COALESCE(i.name, 'Deleted item #' || l.item_id),
+               l.action, l.borrower, l.qty,
+               CASE WHEN l.action='borrow' THEN 'Borrowed from inventory'
+                    ELSE 'Returned to inventory' END,
+               l.timestamp
+        FROM logs AS l
+        LEFT JOIN items AS i ON i.id=l.item_id
+    """)
     conn.commit()
     conn.close()
+
+
+def record_history(db, item_name, action, item_id=None, person=None,
+                   qty=None, details=None, timestamp=None, legacy_log_id=None):
+    timestamp = timestamp or datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    db.execute(
+        "INSERT INTO activity_history "
+        "(legacy_log_id, item_id, item_name, action, person, qty, details, timestamp) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (legacy_log_id, item_id, item_name, action, person, qty, details, timestamp),
+    )
 
 
 def get_outstanding(db, item_id):
@@ -326,6 +367,10 @@ def create_folder():
         "INSERT INTO folders (name, parent_id) VALUES (?, ?)",
         (name, parent_id),
     )
+    record_history(
+        db, f"Folder: {name}", "folder_created",
+        details="Folder created",
+    )
     db.commit()
     flash(f"Created folder '{name}'.", "success")
     return folder_index_redirect(parent_id)
@@ -355,7 +400,12 @@ def rename_folder():
         flash("A folder with that name already exists here.", "error")
         return folder_index_redirect(folder["parent_id"])
 
+    old_name = folder["name"]
     db.execute("UPDATE folders SET name=? WHERE id=?", (name, folder_id))
+    record_history(
+        db, f"Folder: {name}", "folder_renamed",
+        details=f"Renamed from '{old_name}' to '{name}'",
+    )
     db.commit()
     flash(f"Renamed folder to '{name}'.", "success")
     return folder_index_redirect(folder["parent_id"])
@@ -390,6 +440,25 @@ def delete_folder(folder_id):
             folder_ids,
         ).fetchall()
     ]
+    folder_rows = db.execute(
+        f"SELECT id, name FROM folders WHERE id IN ({placeholders})",
+        folder_ids,
+    ).fetchall()
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    for item_id in item_ids:
+        item = db.execute(
+            "SELECT name, quantity FROM items WHERE id=?", (item_id,)
+        ).fetchone()
+        record_history(
+            db, item["name"], "removed", item_id=item_id,
+            qty=item["quantity"] + get_outstanding(db, item_id),
+            details=f"Removed with folder '{folder['name']}'", timestamp=now,
+        )
+    for deleted_folder in folder_rows:
+        record_history(
+            db, f"Folder: {deleted_folder['name']}", "folder_removed",
+            details="Folder deleted with its contents", timestamp=now,
+        )
     if item_ids:
         item_placeholders = ",".join("?" for _ in item_ids)
         db.execute(
@@ -434,6 +503,16 @@ def move_item(item_id):
         return jsonify(error="That item is already in this location."), 400
 
     db.execute("UPDATE items SET folder_id=? WHERE id=?", (folder_id, item_id))
+    destination = "Unfiled" if folder_id is None else db.execute(
+        "SELECT name FROM folders WHERE id=?", (folder_id,)
+    ).fetchone()["name"]
+    item_name = db.execute(
+        "SELECT name FROM items WHERE id=?", (item_id,)
+    ).fetchone()["name"]
+    record_history(
+        db, item_name, "moved", item_id=item_id,
+        details=f"Moved to '{destination}'",
+    )
     db.commit()
     return jsonify(message="Item moved.")
 
@@ -465,8 +544,15 @@ def move_folder(folder_id):
     if folder_name_exists(db, folder["name"], parent_id, folder_id):
         return jsonify(error="A folder with that name already exists there."), 409
 
+    destination = "Unfiled" if parent_id is None else db.execute(
+        "SELECT name FROM folders WHERE id=?", (parent_id,)
+    ).fetchone()["name"]
     db.execute(
         "UPDATE folders SET parent_id=? WHERE id=?", (parent_id, folder_id)
+    )
+    record_history(
+        db, f"Folder: {folder['name']}", "folder_moved",
+        details=f"Moved to '{destination}'",
     )
     db.commit()
     return jsonify(message="Folder moved.")
@@ -484,9 +570,13 @@ def add_item():
             "INSERT INTO items (name, description, quantity) VALUES (?, ?, ?)",
             (name, description, quantity),
         )
-        db.commit()
         item_id = cur.lastrowid
 
+        record_history(
+            db, name, "added", item_id=item_id, qty=quantity,
+            details=f"Added with {quantity} unit(s) in stock",
+        )
+        db.commit()
         generate_qr(item_id)
         flash(f"Added '{name}' and generated its QR code!", "success")
         return redirect(url_for("index"))
@@ -531,11 +621,26 @@ def edit_item(item_id):
         description = request.form.get("description", "").strip()
         quantity = int(request.form.get("quantity", 1))
         new_status = "borrowed" if quantity == 0 else "available"
+        changes = []
+        qty_change = quantity - item["quantity"]
+        if name != item["name"]:
+            changes.append(f"Renamed from '{item['name']}' to '{name}'")
+        if description != (item["description"] or ""):
+            changes.append("Description changed")
+        if qty_change:
+            changes.append(
+                f"Quantity changed from {item['quantity']} to {quantity}"
+            )
 
         db.execute(
             "UPDATE items SET name=?, description=?, quantity=?, status=? WHERE id=?",
             (name, description, quantity, new_status, item_id),
         )
+        if changes:
+            record_history(
+                db, name, "updated", item_id=item_id, qty=qty_change or None,
+                details="; ".join(changes),
+            )
         db.commit()
         flash(f"Updated '{name}'.", "success")
         return redirect(url_for("view_item", item_id=item_id, folder=folder_id))
@@ -550,6 +655,11 @@ def delete_item(item_id):
     folder_id = resolve_folder_context(db, request.form.get("folder_id"))
     item = db.execute("SELECT * FROM items WHERE id = ?", (item_id,)).fetchone()
     if item:
+        record_history(
+            db, item["name"], "removed", item_id=item_id,
+            qty=item["quantity"] + get_outstanding(db, item_id),
+            details="Item removed from inventory",
+        )
         db.execute("DELETE FROM logs WHERE item_id = ?", (item_id,))
         db.execute("DELETE FROM items WHERE id = ?", (item_id,))
         db.commit()
@@ -596,6 +706,12 @@ def borrow_item(item_id):
         db.execute(
             "INSERT INTO logs (item_id, borrower, action, qty, timestamp) VALUES (?, ?, 'borrow', ?, ?)",
             (item_id, borrower, qty, now),
+        )
+        log_id = db.execute("SELECT last_insert_rowid()").fetchone()[0]
+        record_history(
+            db, item["name"], "borrow", item_id=item_id, person=borrower,
+            qty=qty, details=f"Borrowed {qty} unit(s)", timestamp=now,
+            legacy_log_id=log_id,
         )
         db.execute(
             "UPDATE items SET quantity=?, status=? WHERE id=?",
@@ -651,6 +767,12 @@ def return_item(item_id):
         db.execute(
             "INSERT INTO logs (item_id, borrower, action, qty, timestamp) VALUES (?, ?, 'return', ?, ?)",
             (item_id, borrower, qty, now),
+        )
+        log_id = db.execute("SELECT last_insert_rowid()").fetchone()[0]
+        record_history(
+            db, item["name"], "return", item_id=item_id, person=borrower,
+            qty=qty, details=f"Returned {qty} unit(s)", timestamp=now,
+            legacy_log_id=log_id,
         )
         db.execute(
             "UPDATE items SET quantity=?, status=? WHERE id=?",
@@ -789,6 +911,12 @@ def toggle_item(item_id):
             "VALUES (?, ?, 'borrow', ?, ?)",
             (item_id, who, qty, now),
         )
+        log_id = db.execute("SELECT last_insert_rowid()").fetchone()[0]
+        record_history(
+            db, item["name"], "borrow", item_id=item_id, person=who,
+            qty=qty, details=f"Borrowed {qty} unit(s)", timestamp=now,
+            legacy_log_id=log_id,
+        )
         db.execute("UPDATE items SET quantity=?, status=? WHERE id=?",
                    (new_qty, new_status, item_id))
         db.commit()
@@ -816,6 +944,12 @@ def toggle_item(item_id):
             "INSERT INTO logs (item_id, borrower, action, qty, timestamp) "
             "VALUES (?, ?, 'return', ?, ?)",
             (item_id, borrower, qty, now),
+        )
+        log_id = db.execute("SELECT last_insert_rowid()").fetchone()[0]
+        record_history(
+            db, item["name"], "return", item_id=item_id, person=borrower,
+            qty=qty, details=f"Returned {qty} unit(s)", timestamp=now,
+            legacy_log_id=log_id,
         )
         db.execute("UPDATE items SET quantity=?, status=? WHERE id=?",
                    (new_qty, new_status, item_id))
@@ -1000,6 +1134,16 @@ def api_status():
 @app.route("/scan")
 def scan():
     return render_template("scan.html")
+
+
+@app.route("/history")
+def history():
+    db = get_db()
+    entries = db.execute(
+        "SELECT h.*, EXISTS(SELECT 1 FROM items WHERE id=h.item_id) AS item_exists "
+        "FROM activity_history AS h ORDER BY timestamp DESC, id DESC"
+    ).fetchall()
+    return render_template("history.html", entries=entries)
 
 
 # ============================================================
